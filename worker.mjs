@@ -1,7 +1,7 @@
-// Tilawa worker. Owns everything that must outlive the panel: audio playback (a PowerShell
-// MediaPlayer helper), the reciter catalog, photos, the user's library, favorites, playlists and
+// Tilawa worker. Owns everything that must outlive the panel: audio playback,
+// the reciter catalog, photos, the user's library, favorites, playlists and
 // the agent-following logic. The panel is only a remote control.
-import { spawn } from 'node:child_process'
+import { createPlayer } from './player.mjs'
 import { mkdirSync, existsSync, writeFileSync, readFileSync, renameSync, readdirSync, statSync, unlinkSync, createWriteStream } from 'node:fs'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -23,7 +23,7 @@ const pad3 = (n) => String(n).padStart(3, '0')
 const idle = () => ({ state: 'idle', pos: 0, dur: 0 })
 const hash = (s) => createHash('sha1').update(s).digest('hex').slice(0, 20)
 
-let proc = null
+let player = null
 let proxy = null // loopback relay: Windows' media engine cannot open https:// itself
 const DEFAULTS = { mode: 'manual', startDelay: 15, linger: 60, volume: 0.9, localFolder: '' }
 
@@ -250,28 +250,24 @@ export default async function activate(orca) {
   }
   const saveLast = () => store.set('last', { queue: queue.slice(0, 300), idx: qi })
 
-  function ensureProc() {
-    if (proc) return proc
-    proc = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', join(here, 'player.ps1')], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    let buf = ''
-    proc.stdout.setEncoding('utf8')
-    proc.stdout.on('data', (d) => {
-      buf += d; let i
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1)
-        const [c, a, b] = line.split(' ')
-        if (c === 'ready') send(`vol ${settings.volume}`)
-        else if (c === 'started') { ps = { ...ps, state: 'playing', dur: +a || 0, pos: 0 }; emit() }
-        else if (c === 'pos') { ps.pos = +a; ps.dur = +b || ps.dur; orca.panels.post('player.pos', { pos: ps.pos, dur: ps.dur }) }
-        else if (c === 'ended') { next(true) }
-        else if (c === 'error') { ps = idle(); emit(); orca.panels.post('toast', { text: 'Could not play this recitation. Check your connection and try again.' }) }
-      }
-    })
-    proc.stderr.on('data', (d) => orca.log(`[player:err] ${String(d).trim().slice(0, 300)}`))
-    proc.on('exit', () => { proc = null; ps = idle(); emit() })
-    return proc
-  }
-  const send = (line) => { try { ensureProc().stdin.write(line + '\n', 'utf8') } catch {} }
+  player = createPlayer({
+    log: (message) => orca.log(message),
+    started(dur) {
+      if (ps.state === 'idle') return
+      ps.dur = dur
+      if (ps.state === 'loading') ps.state = 'playing'
+      emit()
+    },
+    position(pos, dur) {
+      if (ps.state === 'idle') return
+      ps.pos = pos
+      if (dur && dur !== ps.dur) { ps.dur = dur; emit() }
+      orca.panels.post('player.pos', { pos, dur: ps.dur })
+    },
+    ended() { player.send('stop'); next(true) },
+    error(text) { ps = idle(); emit(); orca.panels.post('toast', { text }) }
+  })
+  const { send } = player
 
   // Playback streams from the URL (a full surah can be 100 MB), unless it is already saved.
   // Only an explicit Download writes to disk.
@@ -331,8 +327,9 @@ export default async function activate(orca) {
     try {
       const file = await playSource(t)
       if (token !== loadToken) return
-      send(`load ${file}`)
-      ps = { state: 'playing', pos: 0, dur: 0 }; emit() // streams start before the duration is known
+      player.load(file, settings.volume)
+      // The Windows helper only reports "started" once the duration is known.
+      if (process.platform === 'win32') { ps.state = 'playing'; emit() }
       startedByAgent = byAgent
       remember(t); saveLast()
     } catch (e) {
@@ -426,10 +423,10 @@ export default async function activate(orca) {
   H('resume', async () => { startedByAgent = false; await resume(); return { ok: true } })
   H('stop', async () => (stop(), { ok: true }))
   H('next', async () => (await next(false), { ok: true }))
-  H('prev', async () => { if (ps.pos > 4) send('seek 0'); else await playIndex(Math.max(0, qi - 1)); return { ok: true } })
-  H('seek', async ({ to }) => { send(`seek ${to}`); ps.pos = to; return { ok: true } })
-  H('skip', async ({ by }) => { const to = Math.max(0, Math.min(ps.dur - 1, ps.pos + by)); send(`seek ${to}`); ps.pos = to; return { ok: true } })
-  H('volume', async ({ v }) => { settings.volume = v; send(`vol ${v}`); await store.set('settings', settings); return { ok: true } })
+  H('prev', async () => { if (ps.pos > 4) send('seek', 0); else await playIndex(Math.max(0, qi - 1)); return { ok: true } })
+  H('seek', async ({ to }) => { send('seek', to); ps.pos = to; return { ok: true } })
+  H('skip', async ({ by }) => { const to = Math.max(0, Math.min(ps.dur - 1, ps.pos + by)); send('seek', to); ps.pos = to; return { ok: true } })
+  H('volume', async ({ v }) => { settings.volume = v; send('vol', v); await store.set('settings', settings); return { ok: true } })
   H('sleep', async ({ minutes }) => {
     clearTimeout(sleepTimer); sleepAt = minutes ? Date.now() + minutes * 60000 : 0
     if (minutes) sleepTimer = setTimeout(() => { sleepAt = 0; pause() }, minutes * 60000)
@@ -494,6 +491,6 @@ export default async function activate(orca) {
 }
 
 export function deactivate() {
-  try { proc?.stdin.write('quit' + String.fromCharCode(10)); proc?.kill() } catch {}
+  player?.close()
   try { proxy?.server.close() } catch {}
 }
