@@ -16,14 +16,14 @@ Quran recitation for [Orca](https://orca.dev) (تلاوة): listen while your ag
 ```sh
 orca plugin validate .
 orca plugin dev load . --approve <fingerprint>   # `dev load .` prints the fingerprint and what it grants
-node names.test.mjs                              # name-matching checks
+node --test                                      # name matching and playback checks
 ```
 
 ## Access it asks for
 
 | Access | Why |
 | --- | --- |
-| Full worker (`trusted-worker`) | Runs a small PowerShell helper that plays audio, fetches the catalog, audio and photos over the network, and reads the folder you choose. |
+| Full worker (`trusted-worker`) | Runs mpv on Linux or a PowerShell helper on Windows, fetches the catalog, audio and photos over the network, and reads the folder you choose. |
 | `agent:read` | Follow mode listens to agent status changes. |
 | `storage:own` | Saves favorites, playlists, settings and the offline list. |
 
@@ -31,11 +31,13 @@ node names.test.mjs                              # name-matching checks
 
 The worker talks to `mp3quran.net` (catalog and audio) and `en.wikipedia.org` / `ar.wikipedia.org` (reciter photos). It sends no analytics or personal data and uses a generic user agent. Photo lookups run one at a time and back off when throttled. Audio reaches the Windows media engine through a loopback relay on `127.0.0.1` (secret path, mp3quran hosts only), because that engine cannot open `https://` itself.
 
-Cached data (catalog, photos, saved surahs) lives in `%LOCALAPPDATA%\orca-tilawa`.
+Cached data (catalog, photos, saved surahs) lives in `%LOCALAPPDATA%\orca-tilawa` on Windows. Linux retains the existing cache at `~/AppData/Local/orca-tilawa` unless `LOCALAPPDATA` is set.
 
 ## Platform
 
-Windows only for now: playback uses the Windows media engine through PowerShell. macOS and Linux would need another player behind the same `load / pause / resume / seek / vol` helper protocol (`player.ps1`).
+- **Linux** requires mpv with `--input-ipc-client` support on Orca's PATH and a working audio output. Install it with `sudo pacman -S mpv` on Arch or `sudo apt install mpv` on Debian/Ubuntu. Tilawa runs mpv without a window or user configuration. Both platforms stream through the same loopback relay.
+- **Windows** uses the Windows media engine through PowerShell.
+- macOS playback is unsupported.
 
 ## Files
 
@@ -44,7 +46,8 @@ Windows only for now: playback uses the Windows media engine through PowerShell.
 | `worker.mjs` | Playback, catalog, local-file merge, photos, favorites, playlists, downloads, agent following. |
 | `names.mjs` | The one name matcher used for merging folders and accepting photos (`names.test.mjs` checks it). |
 | `panel.html`, `panel.js`, `panel.css` | The panel UI, a remote control for the worker. |
-| `player.ps1` | The audio helper process. |
+| `player.mjs` | Player selection, mpv JSON IPC and Windows helper communication. |
+| `player.ps1` | The Windows audio helper process. |
 | `surahs.json` | Surah names in English and Arabic. |
 
 ## Credits
